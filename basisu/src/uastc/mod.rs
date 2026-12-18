@@ -18,6 +18,9 @@ pub mod eac;
 pub mod huff_modes;
 pub mod partitions;
 pub mod patterns;
+#[cfg(any(test, feature = "reference"))]
+#[doc(hidden)]
+pub mod reference;
 pub mod tables;
 pub mod unpack;
 
