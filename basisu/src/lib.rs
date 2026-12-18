@@ -46,6 +46,8 @@ pub mod basislz;
 #[doc(hidden)]
 pub mod bitreader;
 #[doc(hidden)]
+pub mod bits128;
+#[doc(hidden)]
 pub mod color;
 #[doc(hidden)]
 pub mod dispatch;
