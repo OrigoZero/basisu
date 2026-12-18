@@ -31,6 +31,9 @@ zstd = ["dep:ruzstd", "std"]
 # Float sqrt/round for no_std builds (in std, not core). Enable for `no_std`:
 # `--no-default-features --features libm`.
 libm = ["dep:libm"]
+# `uastc::reference`: the UASTC transcoder as 0.1.0 shipped it, for a
+# dependent's tests to hold the transcode to, byte for byte and in speed.
+reference = []
 # The crate does not split target-format families (bc / astc / etc / pvrtc /
 # ...) behind separate features; every convert module and dispatch arm is
 # always compiled in.
