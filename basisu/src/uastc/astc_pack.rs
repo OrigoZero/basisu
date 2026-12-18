@@ -7,6 +7,7 @@ use super::astc_pack_tables::{ASTC_QUINT_ENCODE, ASTC_TRIT_ENCODE};
 use super::tables::{ASTC_BISE_RANGE_TABLE, ENDPOINT_RANGES};
 use super::unpack::unpack_to_block;
 use super::{TOTAL_UASTC_MODES, UASTC_MODE_INDEX_SOLID_COLOR};
+use crate::bits128::BlockWriter;
 
 /// Width of the leading ASTC block-mode field; the config fields that follow
 /// start at this bit offset.
@@ -46,28 +47,20 @@ pub(crate) fn set_bits(buf: &mut [u8], bit_pos: &mut i32, mut value: u32, mut to
     }
 }
 
-/// Write up to 9 bits of `code` at `*bit_pos`, advancing the cursor. A 9-bit
-/// write spans at most two bytes, so this trades the general `set_bits` loop
-/// for two fixed byte ORs.
-fn set_bits_1_to_9(buf: &mut [u8], bit_pos: &mut i32, code: u32, codesize: u32) {
-    debug_assert!(codesize <= 9);
-    if codesize != 0 {
-        let byte_bit_offset = (*bit_pos & 7) as u32;
-        let val = code << byte_bit_offset;
-        let index = (*bit_pos >> 3) as usize;
-        buf[index] |= val as u8;
-        if codesize > (8 - byte_bit_offset) {
-            buf[index + 1] |= (val >> 8) as u8;
-        }
-        *bit_pos += codesize as i32;
-    }
-}
-
 /// BISE-encode five values from a trit range: each value splits into `n` low
 /// bits plus a trit, the five trits pack into one 8-bit code, and that code's
 /// bits interleave with the low bits in the trit-block layout the ASTC
 /// specification defines.
 pub(crate) fn encode_trits(buf: &mut [u8], values: &[u8; 5], bit_pos: &mut i32, n: i32) {
+    for (value, width) in trit_fields(values, n) {
+        set_bits(buf, bit_pos, value, width);
+    }
+}
+
+/// The two bit fields, `(value, width)` in write order, that five values of
+/// a trit range with `n` low bits each encode to.
+#[inline]
+fn trit_fields(values: &[u8; 5], n: i32) -> [(u32, u32); 2] {
     let mut trits = 0i32;
     let mut bits = [0u32; 5];
     let bit_mask = (1u32 << n) - 1;
@@ -78,24 +71,22 @@ pub(crate) fn encode_trits(buf: &mut [u8], values: &[u8; 5], bit_pos: &mut i32, 
         bits[i] = values[i] as u32 & bit_mask;
     }
     let tt = ASTC_TRIT_ENCODE[trits as usize] as u32;
-    set_bits(
-        buf,
-        bit_pos,
-        bits[0] | (extract_bits(tt, 0, 1) << n) | (bits[1] << (2 + n)),
-        (n * 2 + 2) as u32,
-    );
-    set_bits(
-        buf,
-        bit_pos,
-        extract_bits(tt, 2, 3)
-            | (bits[2] << 2)
-            | (extract_bits(tt, 4, 4) << (2 + n))
-            | (bits[3] << (3 + n))
-            | (extract_bits(tt, 5, 6) << (3 + n * 2))
-            | (bits[4] << (5 + n * 2))
-            | (extract_bits(tt, 7, 7) << (5 + n * 3)),
-        (n * 3 + 6) as u32,
-    );
+    [
+        (
+            bits[0] | (extract_bits(tt, 0, 1) << n) | (bits[1] << (2 + n)),
+            (n * 2 + 2) as u32,
+        ),
+        (
+            extract_bits(tt, 2, 3)
+                | (bits[2] << 2)
+                | (extract_bits(tt, 4, 4) << (2 + n))
+                | (bits[3] << (3 + n))
+                | (extract_bits(tt, 5, 6) << (3 + n * 2))
+                | (bits[4] << (5 + n * 2))
+                | (extract_bits(tt, 7, 7) << (5 + n * 3)),
+            (n * 3 + 6) as u32,
+        ),
+    ]
 }
 
 /// BISE-encode three values from a quint range: each value splits into `n`
@@ -105,7 +96,7 @@ pub(crate) fn encode_trits(buf: &mut [u8], values: &[u8; 5], bit_pos: &mut i32, 
 /// variants are in use that differ only at index 124 (three max quints), one
 /// coding 31 and the other 7. Both decode identically, but byte-exact output
 /// requires each pack path to use its own variant.
-fn encode_quints_tab(buf: &mut [u8], values: &[u8; 5], bit_pos: &mut i32, n: i32, tab: &[u8; 125]) {
+fn encode_quints_tab(w: &mut BlockWriter, values: &[u8; 5], n: i32, tab: &[u8; 125]) {
     let mut quints = 0i32;
     let mut bits = [0u32; 3];
     let bit_mask = (1u32 << n) - 1;
@@ -116,9 +107,7 @@ fn encode_quints_tab(buf: &mut [u8], values: &[u8; 5], bit_pos: &mut i32, n: i32
         bits[i] = values[i] as u32 & bit_mask;
     }
     let tt = tab[quints as usize] as u32;
-    set_bits(
-        buf,
-        bit_pos,
+    w.put(
         bits[0]
             | (extract_bits(tt, 0, 2) << n)
             | (bits[1] << (3 + n))
@@ -130,24 +119,31 @@ fn encode_quints_tab(buf: &mut [u8], values: &[u8; 5], bit_pos: &mut i32, n: i32
 }
 
 /// BISE-pack `num_vals` values of `src` into `dst` starting at `bit_pos`,
-/// using the trit, quint, or plain-bits encoding that `range` selects.
-pub(crate) fn pack_bise(dst: &mut [u8; 16], src: &[u8], bit_pos: i32, num_vals: i32, range: usize) {
-    pack_bise_tab(dst, src, bit_pos, num_vals, range, &ASTC_QUINT_ENCODE);
-}
-
-/// `pack_bise` against a caller-chosen quint code table (see
-/// `encode_quints_tab` for why two copies exist).
+/// using the trit, quint, or plain-bits encoding that `range` selects, and
+/// the quint code table `quint_tab` (see `encode_quints_tab` for why two
+/// copies exist).
 pub(crate) fn pack_bise_tab(
     dst: &mut [u8; 16],
     src: &[u8],
-    mut bit_pos: i32,
+    bit_pos: i32,
     num_vals: i32,
     range: usize,
     quint_tab: &[u8; 125],
 ) {
-    // 16 block bytes plus 4 bytes of slack: the last group's write can spill
-    // past byte 15, and only the first 16 bytes are merged into dst below.
-    let mut temp = [0u8; 20];
+    let mut w = BlockWriter::new(dst, bit_pos as u32);
+    pack_bise_into(&mut w, src, num_vals, range, quint_tab);
+    *dst = w.bytes();
+}
+
+/// BISE-pack `num_vals` values of `src` at the writer's cursor. A last
+/// group's bits past the end of the block are dropped.
+fn pack_bise_into(
+    w: &mut BlockWriter,
+    src: &[u8],
+    num_vals: i32,
+    range: usize,
+    quint_tab: &[u8; 125],
+) {
     let num_bits = ASTC_BISE_RANGE_TABLE[range][0];
     let group_size = if ASTC_BISE_RANGE_TABLE[range][1] != 0 {
         5
@@ -170,24 +166,17 @@ pub(crate) fn pack_bise_tab(
                 vals[i as usize] = src[(g * group_size + i) as usize];
             }
             if group_size == 5 {
-                encode_trits(&mut temp, &vals, &mut bit_pos, num_bits);
+                for (value, width) in trit_fields(&vals, num_bits) {
+                    w.put(value, width);
+                }
             } else {
-                encode_quints_tab(&mut temp, &vals, &mut bit_pos, num_bits, quint_tab);
+                encode_quints_tab(w, &vals, num_bits, quint_tab);
             }
         }
     } else {
-        for i in 0..num_vals {
-            set_bits_1_to_9(
-                &mut temp,
-                &mut bit_pos,
-                src[i as usize] as u32,
-                num_bits as u32,
-            );
+        for &v in &src[..num_vals as usize] {
+            w.put(v as u32, num_bits as u32);
         }
-    }
-
-    for (d, t) in dst.iter_mut().zip(temp.iter()) {
-        *d |= *t;
     }
 }
 
@@ -195,147 +184,85 @@ pub(crate) fn pack_bise_tab(
 /// whose extent coordinates are all ones (meaning no extent), with each 8-bit
 /// channel replicated into the 16 bits of its void-extent color field.
 fn pack_astc_solid_block(color: crate::color::Color32) -> [u8; 16] {
-    let (r, g, b, a) = (
-        color[0] as u32,
-        color[1] as u32,
-        color[2] as u32,
-        color[3] as u32,
-    );
-    let mut out = [0u8; 16];
-    out[0] = 0xfc;
-    out[1] = 0xfd;
-    out[2] = 0xff;
-    out[3] = 0xff;
-    out[4..8].copy_from_slice(&0xffffffffu32.to_le_bytes());
-    // bytes 8..16 stay zero; the void-extent color is written into them next.
-    let mut bit_pos = 64i32;
-    set_bits(&mut out, &mut bit_pos, r | (r << 8), 16);
-    set_bits(&mut out, &mut bit_pos, g | (g << 8), 16);
-    set_bits(&mut out, &mut bit_pos, b | (b << 8), 16);
-    set_bits(&mut out, &mut bit_pos, a | (a << 8), 16);
-    out
+    let [r, g, b, a] = color.c;
+    // the void-extent header, then each channel replicated into the 16 bits
+    // of its void-extent color field
+    [
+        0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, r, r, g, g, b, b, a, a,
+    ]
 }
 
-// ASTC stores weights with their bits reversed. These tables map a weight
-// value to its bit-reversed form so it can be written directly: REVn reverses
-// the low n bits of an index in [0, 2^n).
-
-/// 2-bit reversal table.
+/// ASTC stores weights with their bits reversed: a 2-bit weight value's
+/// bit-reversed form, for the packers that write weights one at a time.
 pub(crate) const REV2: [u8; 4] = [0, 2, 1, 3];
-/// 3-bit reversal table.
-const REV3: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
-/// 4-bit reversal table.
-const REV4: [u8; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
-/// 5-bit reversal table.
-const REV5: [u8; 32] = [
-    0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19,
-    11, 27, 7, 23, 15, 31,
-];
 
 /// Pack a decoded ASTC block description into the 16-byte physical block.
 fn pack_astc_block(block: &super::unpack::AstcBlockDesc, uastc_mode: u32) -> [u8; 16] {
-    let mut out = [0u8; 16];
     let total_weights = if block.dual_plane { 32 } else { 16 };
 
-    let mode = MODE_ASTC_BLOCK_MODE[uastc_mode as usize];
-    out[0] = mode as u8;
-    out[1] = (mode >> 8) as u8;
-
-    let mut bit_pos = ASTC_BLOCK_MODE_BITS;
+    let mut w = BlockWriter::default();
+    w.put(
+        MODE_ASTC_BLOCK_MODE[uastc_mode as usize],
+        ASTC_BLOCK_MODE_BITS as u32,
+    );
     let bits_per_weight = ASTC_BISE_RANGE_TABLE[block.weight_range as usize][0];
 
-    set_bits_1_to_9(
-        &mut out,
-        &mut bit_pos,
-        (block.subsets - 1) as u32,
-        ASTC_PART_BITS,
-    );
+    w.put((block.subsets - 1) as u32, ASTC_PART_BITS);
 
     if block.subsets == 1 {
-        set_bits_1_to_9(&mut out, &mut bit_pos, block.cem as u32, ASTC_CEM_BITS);
+        w.put(block.cem as u32, ASTC_CEM_BITS);
     } else {
-        set_bits(
-            &mut out,
-            &mut bit_pos,
-            block.partition_seed as u32,
-            ASTC_PARTITION_INDEX_BITS,
-        );
+        w.put(block.partition_seed as u32, ASTC_PARTITION_INDEX_BITS);
         // low 2 bits zero: every subset shares the single CEM in the top 4 bits
-        set_bits_1_to_9(
-            &mut out,
-            &mut bit_pos,
-            ((block.cem << 2) & 63) as u32,
-            ASTC_CEM_BITS + 2,
-        );
+        w.put(((block.cem << 2) & 63) as u32, ASTC_CEM_BITS + 2);
     }
 
     if block.dual_plane {
         // the CCS field sits directly below the weight data, which fills the
         // block downward from bit 127
         let total_weight_bits = total_weights * bits_per_weight;
-        let mut ccs_bit_pos = 128 - total_weight_bits - ASTC_CCS_BITS as i32;
-        set_bits_1_to_9(&mut out, &mut ccs_bit_pos, block.ccs as u32, ASTC_CCS_BITS);
+        let ccs_bit_pos = (128 - total_weight_bits - ASTC_CCS_BITS as i32) as u32;
+        w.put_at(block.ccs as u32, ASTC_CCS_BITS, ccs_bit_pos);
     }
 
     // the CEM's high bits give its class; a subset has class + 1 endpoint
     // pairs, two BISE values each
     let num_cem_pairs = (1 + (block.cem >> 2)) * block.subsets;
-    pack_bise(
-        &mut out,
+    pack_bise_into(
+        &mut w,
         &block.endpoints,
-        bit_pos,
         num_cem_pairs * 2,
         ENDPOINT_RANGES[uastc_mode as usize] as usize,
+        &ASTC_QUINT_ENCODE,
     );
 
-    // Weight bits, written in reverse bit order from the top of the block.
-    match bits_per_weight {
-        1 => {
-            for i in 0..total_weights {
-                let ofs = (128 - 1 - i) as u32;
-                out[(ofs >> 3) as usize] |= block.weights[i as usize] << (ofs & 7);
+    // Weight bits, written in reverse bit order from the top of the block:
+    // weight `i`'s bit `k` is block bit `127 - i * bits_per_weight - k`. So
+    // the weights packed LSB-first in texel order, bit-reversed as a whole,
+    // are the top of the block: one shift-and-OR pass over the texels (a
+    // vector operation where the target has one) and one bit reversal.
+    let b = bits_per_weight as u32;
+    if (1..=5).contains(&b) {
+        let mask = (1u64 << b) - 1;
+        let weights = &block.weights[..total_weights as usize];
+        if total_weights as u32 * b <= 64 {
+            let mut packed = 0u64;
+            for (i, &wt) in weights.iter().enumerate() {
+                packed |= (u64::from(wt) & mask) << (i as u32 * b);
             }
-        }
-        2 => {
-            for i in 0..total_weights {
-                let ofs = (128 - 2 - i * 2) as u32;
-                out[(ofs >> 3) as usize] |= REV2[block.weights[i as usize] as usize] << (ofs & 7);
+            w.or_high(packed.reverse_bits());
+        } else {
+            let mut packed = 0u128;
+            for (i, &wt) in weights.iter().enumerate() {
+                packed |= u128::from(u64::from(wt) & mask) << (i as u32 * b);
             }
+            let top = packed.reverse_bits();
+            w.or_low(top as u64);
+            w.or_high((top >> 64) as u64);
         }
-        3 => {
-            for i in 0..total_weights {
-                let ofs = (128 - 3 - i * 3) as u32;
-                let rev = (REV3[block.weights[i as usize] as usize] as u32) << (ofs & 7);
-                let mut idx = (ofs >> 3) as usize;
-                out[idx] |= (rev & 0xFF) as u8;
-                idx += 1;
-                if idx < 16 {
-                    out[idx] |= (rev >> 8) as u8;
-                }
-            }
-        }
-        4 => {
-            for i in 0..total_weights {
-                let ofs = (128 - 4 - i * 4) as u32;
-                out[(ofs >> 3) as usize] |= REV4[block.weights[i as usize] as usize] << (ofs & 7);
-            }
-        }
-        5 => {
-            for i in 0..total_weights {
-                let ofs = (128 - 5 - i * 5) as u32;
-                let rev = (REV5[block.weights[i as usize] as usize] as u32) << (ofs & 7);
-                let mut idx = (ofs >> 3) as usize;
-                out[idx] |= (rev & 0xFF) as u8;
-                idx += 1;
-                if idx < 16 {
-                    out[idx] |= (rev >> 8) as u8;
-                }
-            }
-        }
-        _ => {}
     }
 
-    out
+    w.bytes()
 }
 
 /// Decode a 16-byte UASTC block and repack it as a 16-byte ASTC 4x4 block.

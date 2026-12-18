@@ -26,32 +26,13 @@ const OPTIMAL_WEIGHT: u32 = 21;
 /// Build the mode-6 (BC7 777.1) optimal single-color endpoint table, indexed
 /// `[target][pbit]`: for each target `c` and pbit `lp` (applied to both
 /// endpoints), the (lo, hi) 7+pbit endpoints minimizing squared error at the
-/// mode-6 interpolation weight.
+/// mode-6 interpolation weight, the first such pair in `(lo, hi)` order.
 pub fn build_mode6_optimal() -> Box<[[EndpointErr; 2]; 256]> {
     let mut t = Box::new([[EndpointErr::default(); 2]; 256]);
-    for c in 0..256u32 {
-        for lp in 0..2u32 {
-            let mut best = EndpointErr {
-                m_error: u16::MAX,
-                m_lo: 0,
-                m_hi: 0,
-            };
-            for l in 0..128u32 {
-                let low = (l << 1) | lp;
-                for h in 0..128u32 {
-                    let high = (h << 1) | lp;
-                    let k =
-                        ((low * (64 - OPTIMAL_WEIGHT) + high * OPTIMAL_WEIGHT + 32) >> 6) as i32;
-                    let d = k - c as i32;
-                    let err = d * d;
-                    if err < best.m_error as i32 {
-                        best.m_error = err as u16;
-                        best.m_lo = l as u8;
-                        best.m_hi = h as u8;
-                    }
-                }
-            }
-            t[c as usize][lp as usize] = best;
+    for lp in 0..2u32 {
+        let expand = |v: u32| (v << 1) | lp;
+        for c in 0..256u32 {
+            t[c as usize][lp as usize] = best_endpoints(c, expand);
         }
     }
     t
@@ -59,32 +40,76 @@ pub fn build_mode6_optimal() -> Box<[[EndpointErr; 2]; 256]> {
 
 /// Build the mode-5 (BC7 777) optimal single-color endpoint table: for each
 /// target, the (lo, hi) 7-bit endpoints minimizing squared error at the mode-5
-/// interpolation weight.
+/// interpolation weight, the first such pair in `(lo, hi)` order.
 pub fn build_mode5_optimal() -> Box<[EndpointErr; 256]> {
     let mut t = Box::new([EndpointErr::default(); 256]);
+    let expand = |v: u32| (v << 1) | (v >> 6);
     for c in 0..256u32 {
-        let mut best = EndpointErr {
-            m_error: u16::MAX,
-            m_lo: 0,
-            m_hi: 0,
-        };
-        for l in 0..128u32 {
-            let low = (l << 1) | (l >> 6);
-            for h in 0..128u32 {
-                let high = (h << 1) | (h >> 6);
-                let k = ((low * (64 - OPTIMAL_WEIGHT) + high * OPTIMAL_WEIGHT + 32) >> 6) as i32;
-                let d = k - c as i32;
-                let err = d * d;
-                if err < best.m_error as i32 {
-                    best.m_error = err as u16;
-                    best.m_lo = l as u8;
-                    best.m_hi = h as u8;
-                }
-            }
-        }
-        t[c as usize] = best;
+        t[c as usize] = best_endpoints(c, expand);
     }
     t
+}
+
+/// The 7-bit endpoint pair `(lo, hi)` whose interpolation at
+/// `OPTIMAL_WEIGHT` lands closest to `c`, with endpoints expanded to 8 bits
+/// by `expand` (non-decreasing): of the pairs with the least squared error,
+/// the first in `(lo, hi)` order, which is the pair an exhaustive search in
+/// that order keeps.
+///
+/// For a fixed `lo` the interpolation is non-decreasing in `hi`, so the
+/// closest values sit on either side of the first `hi` that reaches `c`, and
+/// the first `hi` giving a value is found by bisection: 128 times a handful
+/// of steps per target instead of 128 * 128.
+fn best_endpoints(c: u32, expand: impl Fn(u32) -> u32) -> EndpointErr {
+    let mut best = EndpointErr {
+        m_error: u16::MAX,
+        m_lo: 0,
+        m_hi: 0,
+    };
+    for l in 0..128u32 {
+        let low = expand(l) * (64 - OPTIMAL_WEIGHT);
+        let k = |h: u32| (low + expand(h) * OPTIMAL_WEIGHT + 32) >> 6;
+        // the first `hi` whose value is at least `v`, or 128 when none is
+        let first_reaching = |v: u32| {
+            let (mut lo, mut hi) = (0u32, 128u32);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if k(mid) >= v {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            lo
+        };
+        let err = |v: u32| {
+            let d = v as i32 - c as i32;
+            (d * d) as u32
+        };
+        let above = first_reaching(c);
+        // the candidates in `hi` order: the first `hi` of the closest value
+        // below `c`, then the first `hi` reaching `c`; the earlier wins a tie
+        let mut candidate: Option<(u32, u32)> = None;
+        if above > 0 {
+            let below = k(above - 1);
+            candidate = Some((first_reaching(below), err(below)));
+        }
+        if above < 128 {
+            let e = err(k(above));
+            if candidate.map_or(true, |(_, best_below)| e < best_below) {
+                candidate = Some((above, e));
+            }
+        }
+        let (h, e) = candidate.expect("128 endpoints give at least one value");
+        if e < u32::from(best.m_error) {
+            best = EndpointErr {
+                m_error: e as u16,
+                m_lo: l as u8,
+                m_hi: h as u8,
+            };
+        }
+    }
+    best
 }
 
 /// Cached mode-6 optimal single-color endpoint table.
@@ -107,6 +132,7 @@ use super::partitions::{
 use super::tables::{COMPS, ENDPOINT_RANGES};
 use super::unpack::{unpack_to_block, UnpackedUastcBlock};
 use super::UASTC_MODE_INDEX_SOLID_COLOR;
+use crate::bits128::BlockWriter;
 use crate::once::OnceBox;
 
 /// Selector written for every texel of a mode-5 solid block; its 2-bit weight
@@ -227,6 +253,12 @@ fn determine_shared_pbits(
 
 /// Like `determine_shared_pbits`, but each endpoint gets its own pbit chosen
 /// independently. Returns (min_color, max_color, pbits).
+///
+/// Both pbit candidates of all four channels are worked at once, in eight
+/// lanes (`lane = pbit * 4 + channel`) that each run the same arithmetic in
+/// the same order as the per-channel definition, so the vector unit does the
+/// quantization of a whole endpoint pair in one pass; only the per-pbit error
+/// sums, whose order fixes their rounding, run channel by channel.
 fn determine_unique_pbits(
     total_comps: u32,
     comp_bits: u32,
@@ -236,50 +268,52 @@ fn determine_unique_pbits(
     let total_bits = comp_bits + 1;
     let iscalep = (1i32 << total_bits) - 1;
     let scalep = iscalep as f32;
+
+    let (mut qmin, mut qmax) = ([0u8; 8], [0u8; 8]);
+    let (mut err_lo, mut err_hi) = ([0f32; 8], [0f32; 8]);
+    for lane in 0..8 {
+        let p = (lane >> 2) as i32;
+        let c = lane & 3;
+        let quantize = |x: f32| {
+            clampi(
+                (((x * scalep - p as f32) / 2.0f32 + 0.5f32) as i32) * 2 + p,
+                p,
+                iscalep - 1 + p,
+            ) as u8
+        };
+        // expand back to 8 bits by folding the field's top bits into its low
+        // bits. total_bits can be 8, and a u8 shifted right by 8 would
+        // overflow, so the shift is done in u32 (where it yields 0).
+        let expand = |q: u8| {
+            let v = q << (8 - total_bits);
+            v | (((v as u32) >> total_bits) as u8)
+        };
+        qmin[lane] = quantize(xl[c]);
+        qmax[lane] = quantize(xh[c]);
+        err_lo[lane] = squaref(expand(qmin[lane]) as f32 - xl[c] * 255.0f32);
+        err_hi[lane] = squaref(expand(qmax[lane]) as f32 - xh[c] * 255.0f32);
+    }
+
     let (mut best_err0, mut best_err1) = (1e9f32, 1e9f32);
     let (mut best_min, mut best_max, mut best_pbits) = ([0u8; 4], [0u8; 4], [0u32; 2]);
-
-    for p in 0..2i32 {
-        let (mut xmin, mut xmax) = ([0u8; 4], [0u8; 4]);
-        for c in 0..4 {
-            xmin[c] = clampi(
-                (((xl[c] * scalep - p as f32) / 2.0f32 + 0.5f32) as i32) * 2 + p,
-                p,
-                iscalep - 1 + p,
-            ) as u8;
-            xmax[c] = clampi(
-                (((xh[c] * scalep - p as f32) / 2.0f32 + 0.5f32) as i32) * 2 + p,
-                p,
-                iscalep - 1 + p,
-            ) as u8;
-        }
-        let (mut slow, mut shigh) = ([0u8; 4], [0u8; 4]);
-        for i in 0..4 {
-            // expand back to 8 bits by folding the field's top bits into its
-            // low bits. total_bits can be 8, and a u8 shifted right by 8 would
-            // overflow, so the shift is done in u32 (where it yields 0).
-            let vl = xmin[i] << (8 - total_bits);
-            slow[i] = vl | (((vl as u32) >> total_bits) as u8);
-            let vh = xmax[i] << (8 - total_bits);
-            shigh[i] = vh | (((vh as u32) >> total_bits) as u8);
-        }
+    for p in 0..2usize {
         let (mut err0, mut err1) = (0f32, 0f32);
         for i in 0..total_comps as usize {
-            err0 += squaref(slow[i] as f32 - xl[i] * 255.0f32);
-            err1 += squaref(shigh[i] as f32 - xh[i] * 255.0f32);
+            err0 += err_lo[p * 4 + i];
+            err1 += err_hi[p * 4 + i];
         }
         if err0 < best_err0 {
             best_err0 = err0;
             best_pbits[0] = p as u32;
             for j in 0..4 {
-                best_min[j] = xmin[j] >> 1;
+                best_min[j] = qmin[p * 4 + j] >> 1;
             }
         }
         if err1 < best_err1 {
             best_err1 = err1;
             best_pbits[1] = p as u32;
             for j in 0..4 {
-                best_max[j] = xmax[j] >> 1;
+                best_max[j] = qmax[p * 4 + j] >> 1;
             }
         }
     }
@@ -369,24 +403,20 @@ fn encode_bc7_block(r: &Bc7Results) -> [u8; 16] {
         }
     }
 
-    let mut block = [0u8; 16];
-    let mut ofs = 0u32;
-    set_block_bits(&mut block, 1 << best_mode, best_mode as u32 + 1, &mut ofs);
+    let mut block = BlockWriter::default();
+    block.put(1 << best_mode, best_mode as u32 + 1);
     if best_mode == 4 || best_mode == 5 {
-        set_block_bits(&mut block, r.rotation, 2, &mut ofs);
+        block.put(r.rotation, 2);
     }
     if best_mode == 4 {
-        set_block_bits(&mut block, r.index_selector, 1, &mut ofs);
+        block.put(r.index_selector, 1);
     }
     if total_partitions > 1 {
-        set_block_bits(
-            &mut block,
-            r.partition,
-            if total_partitions == 64 { 6 } else { 4 },
-            &mut ofs,
-        );
+        block.put(r.partition, if total_partitions == 64 { 6 } else { 4 });
     }
 
+    // each channel's endpoints, low then high of each subset in turn, as one
+    // field (at most 3 subsets * 2 * 8 bits)
     let total_comps = if best_mode >= 4 { 4 } else { 3 };
     for comp in 0..total_comps {
         let prec = if comp == 3 {
@@ -394,58 +424,78 @@ fn encode_bc7_block(r: &Bc7Results) -> [u8; 16] {
         } else {
             G_BC7_COLOR_PRECISION[best_mode] as u32
         };
+        let mask = (1u64 << prec) - 1;
+        let mut field = 0u64;
         for subset in 0..total_subsets {
-            set_block_bits(&mut block, low[subset][comp] as u32, prec, &mut ofs);
-            set_block_bits(&mut block, high[subset][comp] as u32, prec, &mut ofs);
+            let pair = (u64::from(low[subset][comp]) & mask)
+                | (u64::from(high[subset][comp]) & mask) << prec;
+            field |= pair << (subset as u32 * 2 * prec);
         }
+        block.put64(field, total_subsets as u32 * 2 * prec);
     }
 
     if G_BC7_MODE_HAS_P_BITS[best_mode] != 0 {
         for pb in pbits.iter().take(total_subsets) {
-            set_block_bits(&mut block, pb[0], 1, &mut ofs);
+            block.put(pb[0], 1);
             if G_BC7_MODE_HAS_SHARED_P_BITS[best_mode] == 0 {
-                set_block_bits(&mut block, pb[1], 1, &mut ofs);
+                block.put(pb[1], 1);
             }
         }
     }
 
-    for idx in 0..16usize {
-        let mut n = if r.index_selector != 0 {
-            G_BC7_ALPHA_INDEX_BITCOUNT[best_mode] as i32 - r.index_selector as i32
-        } else {
-            G_BC7_COLOR_INDEX_BITCOUNT[best_mode] as i32 + r.index_selector as i32
-        };
-        if idx as i32 == anchor[0] || idx as i32 == anchor[1] || idx as i32 == anchor[2] {
-            n -= 1;
-        }
-        let val = if r.index_selector != 0 {
-            alpha_selectors[idx]
-        } else {
-            color_selectors[idx]
-        };
-        set_block_bits(&mut block, val as u32, n as u32, &mut ofs);
-    }
+    let primary_bits = if r.index_selector != 0 {
+        G_BC7_ALPHA_INDEX_BITCOUNT[best_mode] as u32 - r.index_selector
+    } else {
+        G_BC7_COLOR_INDEX_BITCOUNT[best_mode] as u32 + r.index_selector
+    };
+    let (primary, secondary) = if r.index_selector != 0 {
+        (&alpha_selectors, &color_selectors)
+    } else {
+        (&color_selectors, &alpha_selectors)
+    };
+    let (bits, n) = pack_selectors(primary, primary_bits, &anchor);
+    block.put64(bits, n);
 
     if sep_alpha {
-        for idx in 0..16usize {
-            let mut n = if r.index_selector != 0 {
-                G_BC7_COLOR_INDEX_BITCOUNT[best_mode] as i32 + r.index_selector as i32
-            } else {
-                G_BC7_ALPHA_INDEX_BITCOUNT[best_mode] as i32 - r.index_selector as i32
-            };
-            if idx as i32 == anchor[0] || idx as i32 == anchor[1] || idx as i32 == anchor[2] {
-                n -= 1;
-            }
-            let val = if r.index_selector != 0 {
-                color_selectors[idx]
-            } else {
-                alpha_selectors[idx]
-            };
-            set_block_bits(&mut block, val as u32, n as u32, &mut ofs);
-        }
+        let secondary_bits = if r.index_selector != 0 {
+            G_BC7_COLOR_INDEX_BITCOUNT[best_mode] as u32 + r.index_selector
+        } else {
+            G_BC7_ALPHA_INDEX_BITCOUNT[best_mode] as u32 - r.index_selector
+        };
+        let (bits, n) = pack_selectors(secondary, secondary_bits, &anchor);
+        block.put64(bits, n);
     }
 
-    block
+    block.bytes()
+}
+
+/// The sixteen `bits`-wide selectors of `sel` (`bits` at most 4) as one BC7
+/// index set, LSB-first in texel order, with the top bit of each anchor
+/// texel's selector left out: `(the set's bits, how many)`. `anchors` names
+/// the anchor texels, `-1` for a subset the mode does not have. An anchor's
+/// top bit is zero once the endpoints are ordered, so leaving it out loses
+/// nothing; the selectors are packed at full width first, which is one
+/// vector operation over the sixteen texels where the target has one, and
+/// the anchors' top bits are then taken out highest first.
+#[inline]
+fn pack_selectors(sel: &[u8; 16], bits: u32, anchors: &[i32; 3]) -> (u64, u32) {
+    let mask = (1u64 << bits) - 1;
+    let mut packed = 0u64;
+    for (i, &s) in sel.iter().enumerate() {
+        packed |= (u64::from(s) & mask) << (i as u32 * bits);
+    }
+    let mut taken = [anchors[0], anchors[1], anchors[2]];
+    taken.sort_unstable_by(|a, b| b.cmp(a));
+    let mut count = 16 * bits;
+    for &a in &taken {
+        if a >= 0 {
+            let top = a as u32 * bits + bits - 1;
+            let below = (1u64 << top) - 1;
+            packed = (packed & below) | (((packed >> top) >> 1) << top);
+            count -= 1;
+        }
+    }
+    (packed, count)
 }
 
 /// Build the BC7 block description (mode, endpoints, selectors, partition) from

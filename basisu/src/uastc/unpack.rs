@@ -16,50 +16,11 @@ use super::tables::{
     TOTAL_HINT_BITS, WEIGHT_BITS, WEIGHT_RANGES,
 };
 use super::{TOTAL_UASTC_MODES, UASTC_MODE_INDEX_SOLID_COLOR};
-use crate::bitreader::{read_bit, read_bits1_to_9, read_bits1_to_9_fst, read_bits64};
+use crate::bits128::BlockReader;
 use crate::color::Color32;
 
-// 0..=64 interpolation ramps, one per weight bit width. The 1..3 bit ramps are
-// shared by BC7 and ASTC; the 4 and 5 bit ramps exist only in ASTC.
-static BC7_WEIGHTS1: [u32; 2] = [0, 64];
-static BC7_WEIGHTS2: [u32; 4] = [0, 21, 43, 64];
-static BC7_WEIGHTS3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
-static ASTC_WEIGHTS4: [u32; 16] = [0, 4, 8, 12, 17, 21, 25, 29, 35, 39, 43, 47, 52, 56, 60, 64];
-static ASTC_WEIGHTS5: [u32; 32] = [
-    0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 34, 36, 38, 40, 42, 44, 46, 48, 50,
-    52, 54, 56, 58, 60, 62, 64,
-];
 /// All-zero anchor and partition pattern, used by single-subset modes.
 static ZERO_PATTERN: [u8; 16] = [0; 16];
-
-/// The 0..=64 interpolation weight set for a given weight-bit count (1..=5).
-/// Empty for any other width, which the callers never request.
-fn weight_table(weight_bits: u32) -> &'static [u32] {
-    match weight_bits {
-        1 => &BC7_WEIGHTS1,
-        2 => &BC7_WEIGHTS2,
-        3 => &BC7_WEIGHTS3,
-        4 => &ASTC_WEIGHTS4,
-        5 => &ASTC_WEIGHTS5,
-        _ => &[],
-    }
-}
-
-/// Interpolate two 8-bit endpoints by a 0..=64 weight, expanding each to 16
-/// bits first (sRGB expands as `v << 8 | 0x80` per the ASTC specification,
-/// linear as `v << 8 | v`) and rounding the lerp back down to 8 bits.
-#[inline]
-fn astc_interpolate(mut l: u32, mut h: u32, w: u32, srgb: bool) -> u32 {
-    if srgb {
-        l = (l << 8) | 0x80;
-        h = (h << 8) | 0x80;
-    } else {
-        l = (l << 8) | l;
-        h = (h << 8) | h;
-    }
-    let k = (l * (64 - w) + h * w + 32) >> 6;
-    k >> 8
-}
 
 /// A decoded UASTC block in ASTC terms: the partition/CEM/plane setup plus the
 /// unpacked (still quantized) endpoint and weight values.
@@ -169,6 +130,7 @@ fn get_anchor_indices(
 /// reorders endpoint pairs (inverting the affected weights to compensate) so
 /// that an ASTC decoder will not apply blue contraction, which UASTC never
 /// uses; pixel decode does not need it because the swap is lossless.
+#[inline]
 pub fn unpack_to_block(
     bytes: &[u8; 16],
     blue_contract_check: bool,
@@ -181,23 +143,22 @@ pub fn unpack_to_block(
         return None;
     }
     u.mode = mode;
-    let mut bit_ofs = MODE_HUFF_CODES[mode as usize][1];
+    let mut r = BlockReader::new(bytes, MODE_HUFF_CODES[mode as usize][1]);
 
     if mode == UASTC_MODE_INDEX_SOLID_COLOR {
-        let r = read_bits1_to_9_fst(bytes, &mut bit_ofs, 8);
-        let g = read_bits1_to_9_fst(bytes, &mut bit_ofs, 8);
-        let b = read_bits1_to_9_fst(bytes, &mut bit_ofs, 8);
-        let a = read_bits1_to_9_fst(bytes, &mut bit_ofs, 8);
-        u.solid_color = Color32::new(r, g, b, a);
+        let rgba = r.read(32);
+        u.solid_color = Color32 {
+            c: rgba.to_le_bytes(),
+        };
         if read_hints {
             u.etc1_flip = false;
-            u.etc1_diff = read_bit(bytes, &mut bit_ofs) != 0;
-            u.etc1_inten0 = read_bits1_to_9_fst(bytes, &mut bit_ofs, 3);
+            u.etc1_diff = r.read(1) != 0;
+            u.etc1_inten0 = r.read(3);
             u.etc1_inten1 = 0;
-            u.etc1_selector = read_bits1_to_9_fst(bytes, &mut bit_ofs, 2);
-            u.etc1_r = read_bits1_to_9_fst(bytes, &mut bit_ofs, 5);
-            u.etc1_g = read_bits1_to_9_fst(bytes, &mut bit_ofs, 5);
-            u.etc1_b = read_bits1_to_9_fst(bytes, &mut bit_ofs, 5);
+            u.etc1_selector = r.read(2);
+            u.etc1_r = r.read(5);
+            u.etc1_g = r.read(5);
+            u.etc1_b = r.read(5);
             u.etc1_bias = 0;
             u.etc2_hints = 0;
         }
@@ -207,36 +168,34 @@ pub fn unpack_to_block(
     if read_hints {
         // a hint bit is present in the stream only for modes that carry it, so
         // the table check must short-circuit before any bit is consumed.
-        u.bc1_hint0 =
-            super::tables::HAS_BC1_HINT0[mode as usize] != 0 && read_bit(bytes, &mut bit_ofs) != 0;
-        u.bc1_hint1 =
-            super::tables::HAS_BC1_HINT1[mode as usize] != 0 && read_bit(bytes, &mut bit_ofs) != 0;
-        u.etc1_flip = read_bit(bytes, &mut bit_ofs) != 0;
-        u.etc1_diff = read_bit(bytes, &mut bit_ofs) != 0;
-        u.etc1_inten0 = read_bits1_to_9_fst(bytes, &mut bit_ofs, 3);
-        u.etc1_inten1 = read_bits1_to_9_fst(bytes, &mut bit_ofs, 3);
+        u.bc1_hint0 = super::tables::HAS_BC1_HINT0[mode as usize] != 0 && r.read(1) != 0;
+        u.bc1_hint1 = super::tables::HAS_BC1_HINT1[mode as usize] != 0 && r.read(1) != 0;
+        u.etc1_flip = r.read(1) != 0;
+        u.etc1_diff = r.read(1) != 0;
+        u.etc1_inten0 = r.read(3);
+        u.etc1_inten1 = r.read(3);
         u.etc1_bias = if super::tables::HAS_ETC1_BIAS[mode as usize] != 0 {
-            read_bits1_to_9_fst(bytes, &mut bit_ofs, 5)
+            r.read(5)
         } else {
             0
         };
         u.etc2_hints = if super::tables::HAS_ALPHA[mode as usize] != 0 {
-            read_bits1_to_9_fst(bytes, &mut bit_ofs, 8)
+            r.read(8)
         } else {
             0
         };
     } else {
-        bit_ofs += TOTAL_HINT_BITS[mode as usize] as u32;
+        r.ofs += TOTAL_HINT_BITS[mode as usize] as u32;
     }
 
     let mut subsets = 1u32;
     match mode {
         2 | 4 | 7 | 9 | 16 => {
-            u.common_pattern = read_bits1_to_9_fst(bytes, &mut bit_ofs, 5);
+            u.common_pattern = r.read(5);
             subsets = 2;
         }
         3 => {
-            u.common_pattern = read_bits1_to_9_fst(bytes, &mut bit_ofs, 4);
+            u.common_pattern = r.read(4);
             subsets = 3;
         }
         _ => {}
@@ -268,7 +227,7 @@ pub fn unpack_to_block(
     let mut total_planes = 1u32;
     match mode {
         6 | 11 | 13 => {
-            u.astc.ccs = read_bits1_to_9_fst(bytes, &mut bit_ofs, 2) as i32;
+            u.astc.ccs = r.read(2) as i32;
             total_planes = 2;
         }
         17 => {
@@ -296,105 +255,73 @@ pub fn unpack_to_block(
     // 8-bit bundle, the quint (base 5) parts of 3 values into one 7-bit bundle;
     // each value's plain low bits are read separately below. A final partial
     // bundle is truncated to just the bits its remaining values need.
-    let (mut total_tqs, mut bundle_size, mut mul) = (0u32, 0u32, 0u32);
     if ep_trits != 0 {
-        total_tqs = total_values.div_ceil(5);
-        bundle_size = 5;
-        mul = 3;
+        read_bise_endpoints::<5, 3>(&mut r, &mut u.astc.endpoints, total_values, ep_bits);
     } else if ep_quints != 0 {
-        total_tqs = total_values.div_ceil(3);
-        bundle_size = 3;
-        mul = 5;
-    }
-
-    let mut tq_values = [0u32; 8];
-    for i in 0..total_tqs {
-        let mut num_bits = if ep_trits != 0 { 8 } else { 7 };
-        if i == total_tqs - 1 {
-            let num_remaining = total_values - (total_tqs - 1) * bundle_size;
-            if ep_trits != 0 {
-                num_bits = match num_remaining {
-                    1 => 2,
-                    2 => 4,
-                    3 => 5,
-                    4 => 7,
-                    _ => num_bits,
-                };
-            } else if ep_quints != 0 {
-                num_bits = match num_remaining {
-                    1 => 3,
-                    2 => 5,
-                    _ => num_bits,
-                };
-            }
+        read_bise_endpoints::<3, 5>(&mut r, &mut u.astc.endpoints, total_values, ep_bits);
+    } else {
+        for i in 0..total_values as usize {
+            u.astc.endpoints[i] = r.read(ep_bits) as u8;
         }
-        tq_values[i as usize] = read_bits1_to_9_fst(bytes, &mut bit_ofs, num_bits);
-    }
-
-    let (mut accum, mut accum_remaining, mut next_tq_index) = (0u32, 0u32, 0usize);
-    for i in 0..total_values {
-        let mut value = read_bits1_to_9_fst(bytes, &mut bit_ofs, ep_bits);
-        if total_tqs != 0 {
-            if accum_remaining == 0 {
-                accum = tq_values[next_tq_index];
-                next_tq_index += 1;
-                accum_remaining = bundle_size;
-            }
-            let v = accum % mul;
-            accum /= mul;
-            accum_remaining -= 1;
-            value |= v << ep_bits;
-        }
-        u.astc.endpoints[i as usize] = value as u8;
     }
 
     let (anchor_indices, partition_pattern) = get_anchor_indices(subsets, mode, u.common_pattern);
 
     // Weight decode. Anchor texels store one bit less: their weight's MSB is
-    // zero by construction, as in BC7.
+    // zero by construction, as in BC7. Each weight is one field of the bits
+    // after the endpoints, at an offset that depends only on its index, so the
+    // fields are pulled out independently of one another.
     if mode == 18 {
-        // mode 18 has 5-bit weights (16 * 5 - 1 = 79 bits), too wide for the
-        // single 64-bit read below, so pull them one texel at a time.
-        for i in 0..16usize {
-            let nb = if i != 0 { weight_bits } else { weight_bits - 1 };
-            u.astc.weights[i] = read_bits1_to_9(bytes, &mut bit_ofs, nb) as u8;
+        // mode 18 has 5-bit weights (16 * 5 - 1 = 79 bits), too wide for one
+        // 64-bit window: texel 0 comes from the first, the rest from a window
+        // that starts right after it.
+        let first = r.peek64();
+        u.astc.weights[0] = (first & 15) as u8;
+        r.ofs += 4;
+        let mut rest = r;
+        // texels 1..=15 take 75 bits, more than one window holds: read them
+        // as eight and then seven
+        let lo = rest.peek64();
+        for i in 0..8usize {
+            u.astc.weights[1 + i] = ((lo >> (i * 5)) & 31) as u8;
+        }
+        rest.ofs += 40;
+        let hi = rest.peek64();
+        for i in 0..7usize {
+            u.astc.weights[9 + i] = ((hi >> (i * 5)) & 31) as u8;
         }
     } else {
-        // every other mode's weights fit in 64 bits: grab them in one read and
-        // peel the fields out of the word locally.
-        let n = 64.min(128 - bit_ofs);
-        let mut tmp = bit_ofs;
-        let bits = read_bits64(bytes, &mut tmp, n);
-        let mut wofs = 0u32;
-        let mask = (1u32 << weight_bits) - 1;
-        let anchor_mask = (1u32 << (weight_bits - 1)) - 1;
+        // every other mode's weights fit in 64 bits.
+        let bits = r.peek64();
+        let b = weight_bits;
+        let mask = (1u64 << b) - 1;
+        let anchor_mask = (1u64 << (b - 1)) - 1;
 
         if total_planes == 2 {
-            u.astc.weights[0] = ((bits >> wofs) as u32 & anchor_mask) as u8;
-            wofs += weight_bits - 1;
-            u.astc.weights[1] = ((bits >> wofs) as u32 & anchor_mask) as u8;
-            wofs += weight_bits - 1;
-            for i in 2..32usize {
-                u.astc.weights[i] = ((bits >> wofs) as u32 & mask) as u8;
-                wofs += weight_bits;
+            // texel 0's two weights are the anchors
+            u.astc.weights[0] = (bits & anchor_mask) as u8;
+            u.astc.weights[1] = ((bits >> (b - 1)) & anchor_mask) as u8;
+            for i in 2..32u32 {
+                u.astc.weights[i as usize] = ((bits >> (i * b - 2)) & mask) as u8;
             }
         } else if subsets == 1 {
-            u.astc.weights[0] = ((bits >> wofs) as u32 & anchor_mask) as u8;
-            wofs += weight_bits - 1;
-            for i in 1..16usize {
-                u.astc.weights[i] = ((bits >> wofs) as u32 & mask) as u8;
-                wofs += weight_bits;
+            u.astc.weights[0] = (bits & anchor_mask) as u8;
+            for i in 1..16u32 {
+                u.astc.weights[i as usize] = ((bits >> (i * b - 1)) & mask) as u8;
             }
         } else {
-            let (a0, a1, a2) = (anchor_indices[0], anchor_indices[1], anchor_indices[2]);
+            // a weight starts one bit earlier for each anchor before it
+            let anchors = (1u32 << anchor_indices[0])
+                | (1u32 << anchor_indices[1])
+                | (1u32 << anchor_indices[2]);
             for i in 0..16u32 {
-                if i == a0 as u32 || i == a1 as u32 || i == a2 as u32 {
-                    u.astc.weights[i as usize] = ((bits >> wofs) as u32 & anchor_mask) as u8;
-                    wofs += weight_bits - 1;
+                let before = (anchors & ((1u32 << i) - 1)).count_ones();
+                let m = if anchors >> i & 1 != 0 {
+                    anchor_mask
                 } else {
-                    u.astc.weights[i as usize] = ((bits >> wofs) as u32 & mask) as u8;
-                    wofs += weight_bits;
-                }
+                    mask
+                };
+                u.astc.weights[i as usize] = ((bits >> (i * b - before)) & m) as u8;
             }
         }
     }
@@ -404,18 +331,18 @@ pub fn unpack_to_block(
         // larger unquantized RGB sum; swap each component pair to restore
         // s0 <= s1 and invert that subset's weights so decoded colors are
         // unchanged (the weight ramps are symmetric).
-        let unquant = astc_unquant();
+        let unquant = &astc_unquant()[endpoint_range];
         let mut invert_subset = [false; 3];
         let mut any_flag = false;
         let tc = total_comps as usize;
         for si in 0..subsets as usize {
             let e = &u.astc.endpoints;
-            let s0 = unquant[endpoint_range][e[si * tc * 2] as usize].m_unquant as i32
-                + unquant[endpoint_range][e[si * tc * 2 + 2] as usize].m_unquant as i32
-                + unquant[endpoint_range][e[si * tc * 2 + 4] as usize].m_unquant as i32;
-            let s1 = unquant[endpoint_range][e[si * tc * 2 + 1] as usize].m_unquant as i32
-                + unquant[endpoint_range][e[si * tc * 2 + 3] as usize].m_unquant as i32
-                + unquant[endpoint_range][e[si * tc * 2 + 5] as usize].m_unquant as i32;
+            let s0 = unquant[e[si * tc * 2] as usize].m_unquant as i32
+                + unquant[e[si * tc * 2 + 2] as usize].m_unquant as i32
+                + unquant[e[si * tc * 2 + 4] as usize].m_unquant as i32;
+            let s1 = unquant[e[si * tc * 2 + 1] as usize].m_unquant as i32
+                + unquant[e[si * tc * 2 + 3] as usize].m_unquant as i32
+                + unquant[e[si * tc * 2 + 5] as usize].m_unquant as i32;
             if s1 < s0 {
                 for c in 0..tc {
                     u.astc
@@ -427,14 +354,12 @@ pub fn unpack_to_block(
             }
         }
         if any_flag {
-            let weight_mask = (1u32 << weight_bits) - 1;
+            let weight_mask = ((1u32 << weight_bits) - 1) as u8;
             let tp = total_planes as usize;
             for (i, &subset) in partition_pattern.iter().enumerate().take(16) {
                 if invert_subset[subset as usize] {
-                    u.astc.weights[i * tp] = (weight_mask - u.astc.weights[i * tp] as u32) as u8;
-                    if total_planes == 2 {
-                        u.astc.weights[i * tp + 1] =
-                            (weight_mask - u.astc.weights[i * tp + 1] as u32) as u8;
+                    for p in 0..tp {
+                        u.astc.weights[i * tp + p] = weight_mask - u.astc.weights[i * tp + p];
                     }
                 }
             }
@@ -442,6 +367,56 @@ pub fn unpack_to_block(
     }
 
     Some(u)
+}
+
+/// Read `total_values` BISE endpoint values whose high parts are packed `PER`
+/// to a bundle in base `BASE` (5 trits to 8 bits, or 3 quints to 7 bits),
+/// each followed by `ep_bits` plain low bits. The bundles come first; a final
+/// partial bundle holds just the bits its values need.
+#[inline]
+fn read_bise_endpoints<const PER: u32, const BASE: u32>(
+    r: &mut BlockReader,
+    endpoints: &mut [u8; 18],
+    total_values: u32,
+    ep_bits: u32,
+) {
+    let total_tqs = total_values.div_ceil(PER);
+    let mut tq_values = [0u32; 8];
+    for i in 0..total_tqs {
+        let mut num_bits = if BASE == 3 { 8 } else { 7 };
+        if i == total_tqs - 1 {
+            let num_remaining = total_values - (total_tqs - 1) * PER;
+            num_bits = if BASE == 3 {
+                match num_remaining {
+                    1 => 2,
+                    2 => 4,
+                    3 => 5,
+                    4 => 7,
+                    _ => num_bits,
+                }
+            } else {
+                match num_remaining {
+                    1 => 3,
+                    2 => 5,
+                    _ => num_bits,
+                }
+            };
+        }
+        tq_values[i as usize] = r.read(num_bits);
+    }
+    let (mut accum, mut accum_remaining, mut next_tq_index) = (0u32, 0u32, 0usize);
+    for i in 0..total_values as usize {
+        let value = r.read(ep_bits);
+        if accum_remaining == 0 {
+            accum = tq_values[next_tq_index];
+            next_tq_index += 1;
+            accum_remaining = PER;
+        }
+        let digit = accum % BASE;
+        accum /= BASE;
+        accum_remaining -= 1;
+        endpoints[i] = (value | (digit << ep_bits)) as u8;
+    }
 }
 
 /// Decode a structured block into its 16 RGBA pixels: unquantize the
@@ -462,101 +437,130 @@ pub fn unpack_pixels(
     let total_comps = (COMPS[mode as usize] as u32).min(4) as usize;
     let endpoint_range = ENDPOINT_RANGES[mode as usize] as usize;
     let total_planes = PLANES[mode as usize] as u32;
-    let weight_bits = WEIGHT_BITS[mode as usize] as u32;
-    let weight_levels = 1usize << weight_bits;
-    let unquant = astc_unquant();
+    let weight_bits = WEIGHT_BITS[mode as usize] as usize;
+    let unquant = &astc_unquant()[endpoint_range];
+    let uq = |i: usize| unquant[astc.endpoints[i] as usize].m_unquant;
 
-    let mut endpoints = [[Color32::default(); 2]; 3];
-    for (si, ep) in endpoints.iter_mut().enumerate().take(total_subsets) {
+    // Each subset's two RGBA endpoints. A luminance-alpha mode spreads its
+    // luminance over red, green and blue; a mode without alpha holds 255,
+    // which every weight interpolates to 255.
+    let mut lo = [[255u8; 4]; 3];
+    let mut hi = [[255u8; 4]; 3];
+    for si in 0..total_subsets {
         let base = si * total_comps * 2;
         if total_comps == 2 {
-            let ll = unquant[endpoint_range][astc.endpoints[base] as usize].m_unquant as u32;
-            let lh = unquant[endpoint_range][astc.endpoints[base + 1] as usize].m_unquant as u32;
-            let al = unquant[endpoint_range][astc.endpoints[base + 2] as usize].m_unquant as u32;
-            let ah = unquant[endpoint_range][astc.endpoints[base + 3] as usize].m_unquant as u32;
-            ep[0].set(ll, ll, ll, al);
-            ep[1].set(lh, lh, lh, ah);
+            let (ll, lh, al, ah) = (uq(base), uq(base + 1), uq(base + 2), uq(base + 3));
+            lo[si] = [ll, ll, ll, al];
+            hi[si] = [lh, lh, lh, ah];
         } else {
             for ci in 0..total_comps {
-                ep[0][ci] =
-                    unquant[endpoint_range][astc.endpoints[base + ci * 2] as usize].m_unquant;
-                ep[1][ci] =
-                    unquant[endpoint_range][astc.endpoints[base + ci * 2 + 1] as usize].m_unquant;
+                lo[si][ci] = uq(base + ci * 2);
+                hi[si][ci] = uq(base + ci * 2 + 1);
             }
-            ep[0].c[total_comps..4].fill(255);
-            ep[1].c[total_comps..4].fill(255);
         }
     }
 
-    let pweights = weight_table(weight_bits);
-    let mut block_colors = [[Color32::default(); 32]; 3];
+    // Each subset's color ramp: the RGBA color of every weight level.
+    let levels = 1usize << weight_bits;
+    let weights = &RAMP_WEIGHTS[weight_bits];
+    let mut ramps = [[0u32; 32]; 3];
     for si in 0..total_subsets {
-        for l in 0..weight_levels {
-            if total_comps == 2 {
-                let lc = astc_interpolate(
-                    endpoints[si][0][0] as u32,
-                    endpoints[si][1][0] as u32,
-                    pweights[l],
-                    srgb,
-                );
-                let ac = astc_interpolate(
-                    endpoints[si][0][3] as u32,
-                    endpoints[si][1][3] as u32,
-                    pweights[l],
-                    srgb,
-                );
-                block_colors[si][l].set(lc, lc, lc, ac);
-            } else {
-                for ci in 0..total_comps {
-                    block_colors[si][l][ci] = astc_interpolate(
-                        endpoints[si][0][ci] as u32,
-                        endpoints[si][1][ci] as u32,
-                        pweights[l],
-                        srgb,
-                    ) as u8;
-                }
-                block_colors[si][l].c[total_comps..4].fill(255);
+        for chunk in 0..levels.div_ceil(4) {
+            let level_weights: &[u16; 4] = weights[chunk * 4..chunk * 4 + 4].try_into().unwrap();
+            let colors = interpolate_4_levels(lo[si], hi[si], level_weights, srgb);
+            for k in 0..4 {
+                let c: [u8; 4] = colors[k * 4..k * 4 + 4].try_into().unwrap();
+                ramps[si][chunk * 4 + k] = u32::from_le_bytes(c);
             }
         }
     }
 
-    let partition_pattern: &[u8] = if total_subsets >= 2 {
-        if total_subsets == 3 {
-            &ASTC_BC7_PATTERNS3[common_pattern as usize]
-        } else if mode == 7 {
-            &BC7_3_ASTC2_PATTERNS2[common_pattern as usize]
-        } else {
-            &ASTC_BC7_PATTERNS2[common_pattern as usize]
-        }
-    } else {
-        &ZERO_PATTERN
-    };
-
-    let mut pixels = [Color32::default(); 16];
+    let mut pixels = [0u32; 16];
     if total_planes == 1 {
         if total_subsets == 1 {
             for (i, px) in pixels.iter_mut().enumerate() {
-                *px = block_colors[0][astc.weights[i] as usize];
+                *px = ramps[0][astc.weights[i] as usize];
             }
         } else {
+            let partition_pattern: &[u8] = if total_subsets == 3 {
+                &ASTC_BC7_PATTERNS3[common_pattern as usize]
+            } else if mode == 7 {
+                &BC7_3_ASTC2_PATTERNS2[common_pattern as usize]
+            } else {
+                &ASTC_BC7_PATTERNS2[common_pattern as usize]
+            };
             for (i, px) in pixels.iter_mut().enumerate() {
-                *px = block_colors[partition_pattern[i] as usize][astc.weights[i] as usize];
+                *px = ramps[partition_pattern[i] as usize][astc.weights[i] as usize];
             }
         }
     } else {
+        // the second plane's weight drives channel `ccs`, the first plane's
+        // the other three
+        let second = 0xFFu32 << (8 * (astc.ccs as u32 & 3));
         for (i, px) in pixels.iter_mut().enumerate() {
-            let wi0 = astc.weights[i * 2] as usize;
-            let wi1 = astc.weights[i * 2 + 1] as usize;
-            for comp in 0..4 {
-                px[comp] = if comp as i32 == astc.ccs {
-                    block_colors[0][wi1][comp]
-                } else {
-                    block_colors[0][wi0][comp]
-                };
-            }
+            let first_plane = ramps[0][astc.weights[i * 2] as usize];
+            let second_plane = ramps[0][astc.weights[i * 2 + 1] as usize];
+            *px = (first_plane & !second) | (second_plane & second);
         }
     }
-    pixels
+    pixels.map(|p| Color32 { c: p.to_le_bytes() })
+}
+
+/// The 0..=64 interpolation weights of each weight-bit count (1..=5), indexed
+/// by the bit count, each padded with zeros to a whole number of four-level
+/// chunks. The 1..3 bit ramps are shared by BC7 and ASTC; the 4 and 5 bit
+/// ramps exist only in ASTC.
+static RAMP_WEIGHTS: [[u16; 32]; 6] = {
+    let mut t = [[0u16; 32]; 6];
+    let sets: [&[u16]; 6] = [
+        &[],
+        &[0, 64],
+        &[0, 21, 43, 64],
+        &[0, 9, 18, 27, 37, 46, 55, 64],
+        &[0, 4, 8, 12, 17, 21, 25, 29, 35, 39, 43, 47, 52, 56, 60, 64],
+        &[
+            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 34, 36, 38, 40, 42, 44, 46,
+            48, 50, 52, 54, 56, 58, 60, 62, 64,
+        ],
+    ];
+    let mut b = 0;
+    while b < 6 {
+        let mut i = 0;
+        while i < sets[b].len() {
+            t[b][i] = sets[b][i];
+            i += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
+/// Four levels of a color ramp between the 8-bit RGBA endpoints `lo` and
+/// `hi`: the sixteen bytes are the four levels' RGBA colors in turn, level
+/// `k` interpolated by `weights[k]` (0..=64).
+///
+/// Each channel follows the ASTC decode: both endpoints expand to 16 bits
+/// (sRGB as `v << 8 | 0x80`, linear as `v << 8 | v`), the lerp
+/// `(l16 * (64 - w) + h16 * w + 32) >> 6` rounds, and its top 8 bits are the
+/// result. Written in 16-bit lanes so the sixteen channels are one vector
+/// operation where the target has one: with `a = lo * (64 - w) + hi * w`
+/// (at most 16,320), the expanded sum is `256 * a + b` where `b` is
+/// `a + 32` (linear) or `128 * 64 + 32` (sRGB), and its top bits
+/// `(256 * a + b) >> 14` are `(a >> 6) + (((a & 63) << 8) + b) >> 14`, every
+/// term of which fits 16 bits.
+#[inline(always)]
+fn interpolate_4_levels(lo: [u8; 4], hi: [u8; 4], weights: &[u16; 4], srgb: bool) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (j, o) in out.iter_mut().enumerate() {
+        let l = u16::from(lo[j & 3]);
+        let h = u16::from(hi[j & 3]);
+        let w = weights[j >> 2];
+        let a = l * (64 - w) + h * w;
+        let b = if srgb { 128 * 64 + 32 } else { a + 32 };
+        let t = ((a & 63) << 8) + b;
+        *o = ((a >> 6) + (t >> 14)) as u8;
+    }
+    out
 }
 
 /// Decode a 128-bit UASTC block straight to 16 RGBA pixels. Hints are skipped
