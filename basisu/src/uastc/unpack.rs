@@ -465,13 +465,15 @@ pub fn unpack_pixels(
     let weights = &RAMP_WEIGHTS[weight_bits];
     let mut ramps = [[0u32; 32]; 3];
     for si in 0..total_subsets {
-        for chunk in 0..levels.div_ceil(4) {
-            let level_weights: &[u16; 4] = weights[chunk * 4..chunk * 4 + 4].try_into().unwrap();
-            let colors = interpolate_4_levels(lo[si], hi[si], level_weights, srgb);
-            for k in 0..4 {
-                let c: [u8; 4] = colors[k * 4..k * 4 + 4].try_into().unwrap();
-                ramps[si][chunk * 4 + k] = u32::from_le_bytes(c);
-            }
+        let channels: [[u8; 32]; 4] =
+            core::array::from_fn(|c| interpolate_levels(lo[si][c], hi[si][c], weights, srgb));
+        for (k, color) in ramps[si].iter_mut().enumerate().take(levels) {
+            *color = u32::from_le_bytes([
+                channels[0][k],
+                channels[1][k],
+                channels[2][k],
+                channels[3][k],
+            ]);
         }
     }
 
@@ -507,8 +509,7 @@ pub fn unpack_pixels(
 }
 
 /// The 0..=64 interpolation weights of each weight-bit count (1..=5), indexed
-/// by the bit count, each padded with zeros to a whole number of four-level
-/// chunks. The 1..3 bit ramps are shared by BC7 and ASTC; the 4 and 5 bit
+/// by the bit count, each padded with zeros to 32 levels. The 1..3 bit ramps are shared by BC7 and ASTC; the 4 and 5 bit
 /// ramps exist only in ASTC.
 static RAMP_WEIGHTS: [[u16; 32]; 6] = {
     let mut t = [[0u16; 32]; 6];
@@ -535,26 +536,24 @@ static RAMP_WEIGHTS: [[u16; 32]; 6] = {
     t
 };
 
-/// Four levels of a color ramp between the 8-bit RGBA endpoints `lo` and
-/// `hi`: the sixteen bytes are the four levels' RGBA colors in turn, level
-/// `k` interpolated by `weights[k]` (0..=64).
+/// One channel of a color ramp between the 8-bit endpoints `lo` and `hi`:
+/// level `k` interpolated by `weights[k]` (0..=64), all 32 levels at once
+/// (the levels past a ramp's own are computed and not read).
 ///
-/// Each channel follows the ASTC decode: both endpoints expand to 16 bits
+/// Each level follows the ASTC decode: both endpoints expand to 16 bits
 /// (sRGB as `v << 8 | 0x80`, linear as `v << 8 | v`), the lerp
 /// `(l16 * (64 - w) + h16 * w + 32) >> 6` rounds, and its top 8 bits are the
-/// result. Written in 16-bit lanes so the sixteen channels are one vector
-/// operation where the target has one: with `a = lo * (64 - w) + hi * w`
-/// (at most 16,320), the expanded sum is `256 * a + b` where `b` is
-/// `a + 32` (linear) or `128 * 64 + 32` (sRGB), and its top bits
-/// `(256 * a + b) >> 14` are `(a >> 6) + (((a & 63) << 8) + b) >> 14`, every
-/// term of which fits 16 bits.
+/// result. Written in 16-bit lanes with the endpoints broadcast, so the 32
+/// levels are two or four vector operations where the target has them: with
+/// `a = lo * (64 - w) + hi * w` (at most 16,320), the expanded sum is
+/// `256 * a + b` where `b` is `a + 32` (linear) or `128 * 64 + 32` (sRGB),
+/// and its top bits `(256 * a + b) >> 14` are
+/// `(a >> 6) + (((a & 63) << 8) + b) >> 14`, every term of which fits 16 bits.
 #[inline(always)]
-fn interpolate_4_levels(lo: [u8; 4], hi: [u8; 4], weights: &[u16; 4], srgb: bool) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for (j, o) in out.iter_mut().enumerate() {
-        let l = u16::from(lo[j & 3]);
-        let h = u16::from(hi[j & 3]);
-        let w = weights[j >> 2];
+fn interpolate_levels(lo: u8, hi: u8, weights: &[u16; 32], srgb: bool) -> [u8; 32] {
+    let (l, h) = (u16::from(lo), u16::from(hi));
+    let mut out = [0u8; 32];
+    for (o, &w) in out.iter_mut().zip(weights) {
         let a = l * (64 - w) + h * w;
         let b = if srgb { 128 * 64 + 32 } else { a + 32 };
         let t = ((a & 63) << 8) + b;
