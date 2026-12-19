@@ -252,72 +252,84 @@ fn determine_shared_pbits(
 }
 
 /// Like `determine_shared_pbits`, but each endpoint gets its own pbit chosen
-/// independently. Returns (min_color, max_color, pbits).
+/// independently, for 8-bit endpoint channels `lo` and `hi` (the endpoints
+/// `v / 255` in `[0, 1]`). Returns (min_color, max_color, pbits).
 ///
-/// Both pbit candidates of all four channels are worked at once, in eight
-/// lanes (`lane = pbit * 4 + channel`) that each run the same arithmetic in
-/// the same order as the per-channel definition, so the vector unit does the
-/// quantization of a whole endpoint pair in one pass; only the per-pbit error
-/// sums, whose order fixes their rounding, run channel by channel.
+/// A channel's quantized value and squared error for each pbit depend on its
+/// own 8-bit value alone, so they are read from a table built once from the
+/// per-channel definition; only the per-pbit error sums, whose order fixes
+/// their rounding, are worked here, channel by channel as the definition
+/// adds them.
 fn determine_unique_pbits(
     total_comps: u32,
     comp_bits: u32,
-    xl: &[f32; 4],
-    xh: &[f32; 4],
+    lo: &[u8; 4],
+    hi: &[u8; 4],
 ) -> ([u8; 4], [u8; 4], [u32; 2]) {
-    let total_bits = comp_bits + 1;
-    let iscalep = (1i32 << total_bits) - 1;
-    let scalep = iscalep as f32;
-
-    let (mut qmin, mut qmax) = ([0u8; 8], [0u8; 8]);
-    let (mut err_lo, mut err_hi) = ([0f32; 8], [0f32; 8]);
-    for lane in 0..8 {
-        let p = (lane >> 2) as i32;
-        let c = lane & 3;
-        let quantize = |x: f32| {
-            clampi(
-                (((x * scalep - p as f32) / 2.0f32 + 0.5f32) as i32) * 2 + p,
-                p,
-                iscalep - 1 + p,
-            ) as u8
-        };
-        // expand back to 8 bits by folding the field's top bits into its low
-        // bits. total_bits can be 8, and a u8 shifted right by 8 would
-        // overflow, so the shift is done in u32 (where it yields 0).
-        let expand = |q: u8| {
-            let v = q << (8 - total_bits);
-            v | (((v as u32) >> total_bits) as u8)
-        };
-        qmin[lane] = quantize(xl[c]);
-        qmax[lane] = quantize(xh[c]);
-        err_lo[lane] = squaref(expand(qmin[lane]) as f32 - xl[c] * 255.0f32);
-        err_hi[lane] = squaref(expand(qmax[lane]) as f32 - xh[c] * 255.0f32);
-    }
-
+    let table = &unique_pbit_table()[comp_bits as usize];
     let (mut best_err0, mut best_err1) = (1e9f32, 1e9f32);
     let (mut best_min, mut best_max, mut best_pbits) = ([0u8; 4], [0u8; 4], [0u32; 2]);
     for p in 0..2usize {
         let (mut err0, mut err1) = (0f32, 0f32);
         for i in 0..total_comps as usize {
-            err0 += err_lo[p * 4 + i];
-            err1 += err_hi[p * 4 + i];
+            err0 += table[p][lo[i] as usize].1;
+            err1 += table[p][hi[i] as usize].1;
         }
         if err0 < best_err0 {
             best_err0 = err0;
             best_pbits[0] = p as u32;
             for j in 0..4 {
-                best_min[j] = qmin[p * 4 + j] >> 1;
+                best_min[j] = table[p][lo[j] as usize].0 >> 1;
             }
         }
         if err1 < best_err1 {
             best_err1 = err1;
             best_pbits[1] = p as u32;
             for j in 0..4 {
-                best_max[j] = qmax[p * 4 + j] >> 1;
+                best_max[j] = table[p][hi[j] as usize].0 >> 1;
             }
         }
     }
     (best_min, best_max, best_pbits)
+}
+
+/// For each component bit count (indexed by it, 1..=7) and pbit, and each
+/// 8-bit channel value `v`: the value quantized to the bit count plus that
+/// pbit, and the squared error of its expansion back to 8 bits against
+/// `v`, worked from `x = v / 255` exactly as the per-channel definition of
+/// the unique-pbit search works them.
+type UniquePbitTable = [[[(u8, f32); 256]; 2]; 8];
+
+/// The cached [`UniquePbitTable`].
+fn unique_pbit_table() -> &'static UniquePbitTable {
+    static T: OnceBox<UniquePbitTable> = OnceBox::new();
+    T.get_or_init(|| {
+        let mut t = Box::new([[[(0u8, 0f32); 256]; 2]; 8]);
+        for comp_bits in 1..8u32 {
+            let total_bits = comp_bits + 1;
+            let iscalep = (1i32 << total_bits) - 1;
+            let scalep = iscalep as f32;
+            for p in 0..2i32 {
+                for v in 0..256usize {
+                    let x = v as f32 / 255.0f32;
+                    let q = clampi(
+                        (((x * scalep - p as f32) / 2.0f32 + 0.5f32) as i32) * 2 + p,
+                        p,
+                        iscalep - 1 + p,
+                    ) as u8;
+                    // expand back to 8 bits by folding the field's top bits
+                    // into its low bits. total_bits can be 8, and a u8 shifted
+                    // right by 8 would overflow, so the shift is done in u32
+                    // (where it yields 0).
+                    let e = q << (8 - total_bits);
+                    let expanded = e | (((e as u32) >> total_bits) as u8);
+                    t[comp_bits as usize][p as usize][v] =
+                        (q, squaref(expanded as f32 - x * 255.0f32));
+                }
+            }
+        }
+        t
+    })
 }
 
 /// Write `num_bits` of `val` at `*ofs` (LSB-first), advancing `*ofs`.
@@ -517,31 +529,20 @@ fn build_bc7_results(u: &UnpackedUastcBlock) -> Option<Bc7Results> {
     match mode {
         0 | 5 | 10 | 12 | 14 | 15 | 18 => {
             d.mode = 6;
-            let (mut xl, mut xh) = ([0f32; 4], [0f32; 4]);
-            if total_comps == 2 {
-                xl[0] = uq(0) as f32 / 255.0;
-                xh[0] = uq(1) as f32 / 255.0;
-                xl[1] = xl[0];
-                xh[1] = xh[0];
-                xl[2] = xl[0];
-                xh[2] = xh[0];
-                xl[3] = uq(2) as f32 / 255.0;
-                xh[3] = uq(3) as f32 / 255.0;
+            let uq8 = |i: usize| uq(i) as u8;
+            let (xl, xh) = if total_comps == 2 {
+                (
+                    [uq8(0), uq8(0), uq8(0), uq8(2)],
+                    [uq8(1), uq8(1), uq8(1), uq8(3)],
+                )
+            } else if total_comps == 4 {
+                (
+                    [uq8(0), uq8(2), uq8(4), uq8(6)],
+                    [uq8(1), uq8(3), uq8(5), uq8(7)],
+                )
             } else {
-                xl[0] = uq(0) as f32 / 255.0;
-                xl[1] = uq(2) as f32 / 255.0;
-                xl[2] = uq(4) as f32 / 255.0;
-                xh[0] = uq(1) as f32 / 255.0;
-                xh[1] = uq(3) as f32 / 255.0;
-                xh[2] = uq(5) as f32 / 255.0;
-                if total_comps == 4 {
-                    xl[3] = uq(6) as f32 / 255.0;
-                    xh[3] = uq(7) as f32 / 255.0;
-                } else {
-                    xl[3] = 1.0;
-                    xh[3] = 1.0;
-                }
-            }
+                ([uq8(0), uq8(2), uq8(4), 255], [uq8(1), uq8(3), uq8(5), 255])
+            };
             let (bmin, bmax, pb) =
                 determine_unique_pbits(if total_comps == 2 { 4 } else { total_comps }, 7, &xl, &xh);
             d.low[0] = bmin;
@@ -575,18 +576,8 @@ fn build_bc7_results(u: &UnpackedUastcBlock) -> Option<Bc7Results> {
         }
         1 => {
             d.mode = 3;
-            let xl = [
-                e[0] as f32 / 255.0,
-                e[2] as f32 / 255.0,
-                e[4] as f32 / 255.0,
-                1.0,
-            ];
-            let xh = [
-                e[1] as f32 / 255.0,
-                e[3] as f32 / 255.0,
-                e[5] as f32 / 255.0,
-                1.0,
-            ];
+            let xl = [e[0], e[2], e[4], 255];
+            let xh = [e[1], e[3], e[5], 255];
             let (bmin, bmax, pb) = determine_unique_pbits(3, 7, &xl, &xh);
             d.low[0][..3].copy_from_slice(&bmin[..3]);
             d.high[0][..3].copy_from_slice(&bmax[..3]);
@@ -642,11 +633,11 @@ fn build_bc7_results(u: &UnpackedUastcBlock) -> Option<Bc7Results> {
             let desc = ASTC_BC7_COMMON_PARTITIONS2[u.common_pattern as usize];
             d.partition = desc.bc7 as u32;
             let invert = desc.invert;
-            let (mut xl, mut xh) = ([0f32, 0.0, 0.0, 1.0], [0f32, 0.0, 0.0, 1.0]);
+            let (mut xl, mut xh) = ([0u8, 0, 0, 255], [0u8, 0, 0, 255]);
             for subset in 0..2usize {
                 for i in 0..3usize {
-                    xl[i] = uq(i * 2 + subset * 6) as f32 / 255.0;
-                    xh[i] = uq(i * 2 + subset * 6 + 1) as f32 / 255.0;
+                    xl[i] = uq(i * 2 + subset * 6) as u8;
+                    xh[i] = uq(i * 2 + subset * 6 + 1) as u8;
                 }
                 let (bmin, bmax, pb) = determine_unique_pbits(3, 7, &xl, &xh);
                 let bi = if invert { 1 - subset } else { subset };
@@ -758,26 +749,20 @@ fn build_bc7_results(u: &UnpackedUastcBlock) -> Option<Bc7Results> {
             d.partition = desc.bc7 as u32;
             let invert = desc.invert;
             for astc_subset in 0..2usize {
-                let (mut xl, mut xh) = ([0f32; 4], [0f32; 4]);
-                if total_comps == 2 {
-                    xl[0] = uq(astc_subset * 4) as f32 / 255.0;
-                    xh[0] = uq(1 + astc_subset * 4) as f32 / 255.0;
-                    xl[1] = xl[0];
-                    xh[1] = xh[0];
-                    xl[2] = xl[0];
-                    xh[2] = xh[0];
-                    xl[3] = uq(2 + astc_subset * 4) as f32 / 255.0;
-                    xh[3] = uq(3 + astc_subset * 4) as f32 / 255.0;
+                let uq8 = |i: usize| uq(i) as u8;
+                let (xl, xh) = if total_comps == 2 {
+                    let o = astc_subset * 4;
+                    (
+                        [uq8(o), uq8(o), uq8(o), uq8(o + 2)],
+                        [uq8(o + 1), uq8(o + 1), uq8(o + 1), uq8(o + 3)],
+                    )
                 } else {
-                    xl[0] = uq(astc_subset * 8) as f32 / 255.0;
-                    xl[1] = uq(2 + astc_subset * 8) as f32 / 255.0;
-                    xl[2] = uq(4 + astc_subset * 8) as f32 / 255.0;
-                    xl[3] = uq(6 + astc_subset * 8) as f32 / 255.0;
-                    xh[0] = uq(1 + astc_subset * 8) as f32 / 255.0;
-                    xh[1] = uq(3 + astc_subset * 8) as f32 / 255.0;
-                    xh[2] = uq(5 + astc_subset * 8) as f32 / 255.0;
-                    xh[3] = uq(7 + astc_subset * 8) as f32 / 255.0;
-                }
+                    let o = astc_subset * 8;
+                    (
+                        [uq8(o), uq8(o + 2), uq8(o + 4), uq8(o + 6)],
+                        [uq8(o + 1), uq8(o + 3), uq8(o + 5), uq8(o + 7)],
+                    )
+                };
                 let (bmin, bmax, pb) = determine_unique_pbits(4, 5, &xl, &xh);
                 let bi = if invert { 1 - astc_subset } else { astc_subset };
                 d.low[bi] = bmin;
